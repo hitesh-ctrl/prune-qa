@@ -1,0 +1,51 @@
+name: Nightly Full Suite
+
+on:
+  schedule:
+    - cron: "0 2 * * *"
+  workflow_dispatch:
+    inputs:
+      include_fuzz:
+        description: "Run Account B Schemathesis fuzz tests"
+        type: boolean
+        default: false
+
+jobs:
+  full-suite:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      PRUNE_BASE_URL: https://api.withprune.com
+      PRUNE_ACCOUNT_A_CI_KEY: ${{ secrets.PRUNE_ACCOUNT_A_CI_KEY }}
+      PRUNE_ACCOUNT_A_UNRESTRICTED_KEY: ${{ secrets.PRUNE_ACCOUNT_A_UNRESTRICTED_KEY }}
+      PRUNE_ACCOUNT_B_CI_KEY: ${{ secrets.PRUNE_ACCOUNT_B_CI_KEY }}
+      PRUNE_ACCOUNT_B_UNRESTRICTED_KEY: ${{ secrets.PRUNE_ACCOUNT_B_UNRESTRICTED_KEY }}
+      PRUNE_MOCK_UPSTREAM_URL: ${{ secrets.PRUNE_MOCK_UPSTREAM_URL }}
+      PRUNE_MAX_RUN_COST_USD: "1.00"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Restore previous run snapshots for version diffing
+        uses: actions/cache@v4
+        with:
+          path: |
+            reports/last_run.json
+            reports/history
+          key: prune-nightly-history-${{ github.run_id }}
+          restore-keys: |
+            prune-nightly-history-
+      - uses: astral-sh/setup-uv@v4
+      - name: Install dependencies
+        run: uv sync
+      - name: Run full QA suite (excluding fuzz unless requested)
+        run: |
+          if [ "${{ inputs.include_fuzz }}" = "true" ]; then
+            uv run pytest -m "not unit" --junitxml=reports/junit-nightly.xml
+          else
+            uv run pytest -m "not unit and not fuzz" --junitxml=reports/junit-nightly.xml
+          fi
+      - name: Upload JUnit XML & HTML report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-reports-${{ github.run_number }}
+          path: reports/

@@ -1,0 +1,65 @@
+name: Post-Deploy Smoke Check
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+
+jobs:
+  check-deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    env:
+      PRUNE_BASE_URL: https://api.withprune.com
+      PRUNE_ACCOUNT_A_CI_KEY: ${{ secrets.PRUNE_ACCOUNT_A_CI_KEY }}
+      PRUNE_ACCOUNT_B_CI_KEY: ${{ secrets.PRUNE_ACCOUNT_B_CI_KEY }}
+      PRUNE_MAX_RUN_COST_USD: "0.10"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Restore last seen Prune commit and run history
+        id: cache-commit
+        uses: actions/cache@v4
+        with:
+          path: |
+            .last_commit
+            reports/last_run.json
+            reports/history
+          key: prune-version-${{ github.run_id }}
+          restore-keys: |
+            prune-version-
+
+      - name: Poll /version for new Prune deploy
+        id: version
+        run: |
+          CURRENT=$(curl -fsSL https://api.withprune.com/version | python3 -c "import sys, json; print(json.load(sys.stdin).get('commit', ''))")
+          PREVIOUS=""
+          if [ -f .last_commit ]; then
+            PREVIOUS=$(cat .last_commit)
+          fi
+          echo "current=$CURRENT" >> "$GITHUB_OUTPUT"
+          echo "previous=$PREVIOUS" >> "$GITHUB_OUTPUT"
+          if [ "$CURRENT" != "$PREVIOUS" ] || [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "$CURRENT" > .last_commit
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: astral-sh/setup-uv@v4
+        if: steps.version.outputs.changed == 'true'
+
+      - name: Install dependencies
+        if: steps.version.outputs.changed == 'true'
+        run: uv sync
+
+      - name: Run smoke suite on new deploy
+        if: steps.version.outputs.changed == 'true'
+        run: uv run pytest -m smoke --junitxml=reports/junit-post-deploy.xml
+
+      - name: Upload post-deploy reports
+        if: always() && steps.version.outputs.changed == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: post-deploy-${{ steps.version.outputs.current }}
+          path: reports/

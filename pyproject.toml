@@ -1,0 +1,63 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "prune-qa"
+version = "0.1.0"
+description = "Automated black-box QA and contract testing framework for the Prune LLM gateway"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "httpx>=0.27.0",
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.24.0",
+    "pytest-timeout>=2.3.1",
+    "cryptography>=43.0.0",
+    "pydantic>=2.9.0",
+    "tiktoken>=0.8.0",
+    "schemathesis>=3.38.0",
+    "starlette>=0.41.0",
+    "uvicorn>=0.32.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "ruff>=0.7.0",
+    "respx>=0.21.1",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["prune_qa"]
+
+[tool.pytest.ini_options]
+minversion = "8.0"
+testpaths = ["tests"]
+addopts = [
+    "-ra",
+    "--strict-markers",
+    "--strict-config",
+]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+markers = [
+    "unit: Offline unit tests for the QA framework itself and mock upstream (no live API calls)",
+    "smoke: Fast critical-path checks (<3 min total)",
+    "costs_money: Calls a real paid LLM provider through Prune",
+    "destructive: Mutates account state (keys, vault, limits) and cleans up after itself",
+    "fuzz: OpenAPI contract/fuzz tests (Account B only, rate-limited)",
+    "slow: Tests that wait for rate-limit windows, streaming timeouts, or batch polling",
+    "openai: Requires OpenAI provider key in Account A vault",
+    "anthropic: Requires Anthropic provider key in Account A vault",
+    "gemini: Requires Gemini provider key in Account A vault",
+    "openrouter: Requires OpenRouter provider key in Account A vault",
+    "ollama: Uses the mock Ollama upstream configured on Account B",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+ignore = ["E501"]
