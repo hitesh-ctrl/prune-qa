@@ -14,6 +14,8 @@ Place your file under `tests/<area>/test_<feature>.py` (e.g., `tests/shield/test
 - `public_client` — Unauthenticated client (also accepts `api_key=...` and `auth_style=...` overrides).
 - `config` — `PruneConfig` with cheap models (`config.models.openai`, `config.models.anthropic`, etc.).
 - `run_id` / `nonce` — Per-test unique IDs to prevent cache or counter leakage.
+- `mock_calls(text)` — How many calls containing `text` reached Account B's mock provider. For a blocked or cached call it must not go up. Mark the test `ollama`.
+- `client.chat(model, prompt)` / `client.chat_stream(...)` — One-line chat calls. The stream result has `text`, `usage`, `receipt`, `tool_calls` and `finish_reasons`.
 - `mint_temp_key` — Mints a temporary scoped key on Account A and revokes it automatically in teardown.
 
 ## Step 3: Apply markers and cost estimates
@@ -27,7 +29,7 @@ from prune_qa.config import PruneConfig
 
 
 @pytest.mark.costs_money
-@pytest.mark.openai
+@pytest.mark.gemini
 @pytest.mark.cost(0.001)
 def test_my_new_feature(client_a: PruneClient, config: PruneConfig, run_id: str) -> None:
     resp = client_a.post(
@@ -35,7 +37,7 @@ def test_my_new_feature(client_a: PruneClient, config: PruneConfig, run_id: str)
         run_id=run_id,
         headers={"X-Prune-Cache": "off"},
         json_body={
-            "model": config.models.openai,
+            "model": config.models.gemini,
             "messages": [{"role": "user", "content": unique_prompt()}],
             "temperature": 0,
             "max_tokens": 8,

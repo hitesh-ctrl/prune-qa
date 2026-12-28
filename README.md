@@ -31,9 +31,19 @@ Set at minimum:
 - `PRUNE_ACCOUNT_A_UNRESTRICTED_KEY` — unrestricted key on Account A (only used by `destructive` key/vault tests)
 - `PRUNE_ACCOUNT_B_CI_KEY` / `PRUNE_ACCOUNT_B_UNRESTRICTED_KEY` — second isolated Prune account with **no real provider keys**
 
+- `PRUNE_MOCK_ADMIN_TOKEN` — any long random text, for the mock provider
+
+[docs/account-setup.md](docs/account-setup.md) has the full steps.
+
+**Only free providers run by default: Gemini and OpenRouter (`:free` models).** Tests marked `openai` or `anthropic` are left out until you set `PRUNE_PROVIDERS=gemini,openrouter,openai,anthropic`.
+
 ### 4. Run suites
 
 ```bash
+# Provider, streaming and cache tests on our own mock (free). Starts the mock and a tunnel,
+# points Account B at them, runs, and cleans up. Needs `cloudflared`.
+uv run python scripts/run_live.py
+
 # Fast smoke suite (<3 min)
 uv run pytest -m smoke
 
@@ -44,10 +54,10 @@ uv run pytest -m "smoke and not costs_money"
 uv run pytest -m "not unit and not fuzz" --junitxml=reports/junit.xml
 
 # Single provider
-uv run pytest -m openai
+uv run pytest -m gemini
 
 # OpenAPI contract / fuzz suite (Account B ONLY, rate-limited <= 1 req/s)
-uv run pytest -m fuzz
+PRUNE_FUZZ_OK=1 uv run pytest -m fuzz
 ```
 
 ## Architecture
@@ -59,24 +69,30 @@ prune_qa/
   client.py      # Thin httpx wrapper: 3 auth styles, SSE streaming, X-Prune-Run-Id, redaction
   receipts.py    # prune_metadata extraction & offline Ed25519 verification
   pricing.py     # Published per-model prices, tolerance math, tiktoken cross-check
+  setup_checks.py # Is our own setup ready: mock reachable, no real keys on Account B
+  providers.py   # Run one test on every provider
   assertions.py  # Reusable structural checks (headers, error envelope, usage/receipt parity)
   classify.py    # Automated triage: prune / upstream / test / environment
   diff.py        # Version-to-version snapshot diff & regression analytics
   reporting.py   # Standalone HTML report + GitHub Actions markdown summary + curl repro
+mock_upstream/   # The fake AI provider for Account B. server.py lists the answers it can give
+scripts/         # Account setup, and run_live.py
 tests/
   unit/  smoke/  auth/  keys/  proxy/
   routing/  usage_cost/  shield/  receipts/  audit/
+  providers/  streaming/  caching/  contract/
 data/
   prompts.py            # Nonce prompts, synthetic PII, prompt injection, paraphrases
+  tools.py              # Tool definitions for tool-call tests
   openapi.snapshot.json # Snapshot of https://api.withprune.com/openapi.json (41 ops)
 ```
 
 ## Safety & Production Guardrails
 
-- **Cost guard:** Every paid test declares an estimated cost (`@pytest.mark.cost(...)` or `@pytest.mark.costs_money`). The session aborts automatically before projected spend exceeds `PRUNE_MAX_RUN_COST_USD` (default `$1.00`).
+- **Cost guard:** Every paid test declares an estimated cost (`@pytest.mark.cost(...)` or `@pytest.mark.costs_money`). The session aborts automatically before projected spend exceeds `PRUNE_MAX_RUN_COST_USD` (default `$1.00`). If receipts show that a test cost more than its estimate, the higher amount counts.
 - **Rate-limit throttle:** Built into `PruneClient` so proxy calls stay well below 2,000 req/hr and account routes (`/v1/auth/*`, `/v1/keys*`, `/v1/audit/*`) stay at `<= 9 req/min`.
 - **Secret redaction:** Keys are scrubbed from logs, HTML reports, and copy-paste `curl` repro commands (`$PRUNE_API_KEY`).
-- **Fuzz isolation:** Schemathesis runs strictly against Account B at `<= 1 req/s` with `X-Prune-Run-Budget-Usd: 0` and capped examples.
+- **Fuzz isolation:** Schemathesis runs strictly against Account B at `<= 1 req/s` with capped examples (`PRUNE_FUZZ_EXAMPLES`, default 8 per operation). It needs `PRUNE_FUZZ_OK=1` and refuses to start if Account B has a real provider key.
 
 ## Reading Reports & Version-to-Version Diffs
 
@@ -104,5 +120,6 @@ uv run python -m prune_qa.diff reports/history/<prev>.json reports/history/<curr
 
 - [Week 1 Research Note](docs/research-note.md)
 - [41-Operation OpenAPI Inventory & Test Plan](docs/operation-inventory.md)
+- [Account and Key Setup](docs/account-setup.md)
 - [Adding a New Test (under 30 minutes)](docs/adding-a-test.md)
 - [Findings Log](docs/findings-log.md)

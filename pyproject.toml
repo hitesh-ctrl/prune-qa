@@ -16,7 +16,9 @@ dependencies = [
     "cryptography>=43.0.0",
     "pydantic>=2.9.0",
     "tiktoken>=0.8.0",
-    "schemathesis>=3.38.0",
+    "schemathesis>=4.36,<5",
+    "requests>=2.31",
+    "prune-sdk==0.3.8",  # Prune's own receipt verifier
     "starlette>=0.41.0",
     "uvicorn>=0.32.0",
 ]
@@ -43,7 +45,7 @@ asyncio_default_fixture_loop_scope = "function"
 markers = [
     "unit: Offline unit tests for the QA framework itself and mock upstream (no live API calls)",
     "smoke: Fast critical-path checks (<3 min total)",
-    "costs_money: Calls a real paid LLM provider through Prune",
+    "costs_money: Calls a real LLM provider through Prune (free with the default providers)",
     "destructive: Mutates account state (keys, vault, limits) and cleans up after itself",
     "fuzz: OpenAPI contract/fuzz tests (Account B only, rate-limited)",
     "slow: Tests that wait for rate-limit windows, streaming timeouts, or batch polling",
@@ -51,7 +53,7 @@ markers = [
     "anthropic: Requires Anthropic provider key in Account A vault",
     "gemini: Requires Gemini provider key in Account A vault",
     "openrouter: Requires OpenRouter provider key in Account A vault",
-    "ollama: Uses the mock Ollama upstream configured on Account B",
+    "ollama: Uses the mock Ollama upstream that Account B points at (free)",
 ]
 
 [tool.ruff]

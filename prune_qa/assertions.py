@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 import httpx
+import pytest
 
 
 def header_ci(headers: httpx.Headers | dict[str, str], name: str) -> str | None:
@@ -116,3 +117,35 @@ def assert_usage_matches_receipt(body: dict[str, Any]) -> None:
         assert r_out == completion_tokens, (
             f"Output token mismatch: usage={completion_tokens} receipt={r_out}"
         )
+
+
+def assert_usage(usage: dict[str, Any] | None) -> None:
+    """Assert that a usage block is there and both counts are above zero."""
+    assert usage, "no usage block in the response"
+    assert usage["prompt_tokens"] > 0, f"prompt_tokens is {usage['prompt_tokens']}"
+    assert usage["completion_tokens"] > 0, f"completion_tokens is {usage['completion_tokens']}"
+
+
+def assert_token_counts(usage: dict[str, Any] | None, receipt: dict[str, Any] | None, prompt: int, completion: int) -> None:
+    """For the mock on the Ollama route: usage and receipt both show what the provider reported, and the cost is $0,
+    because people run Ollama on their own machines. Names everything that is wrong at once."""
+    problems = []
+    if not usage:
+        problems.append("the response has no `usage` block")
+    elif (seen := (usage.get("prompt_tokens"), usage.get("completion_tokens"))) != (prompt, completion):
+        problems.append(f"`usage` says {seen}")
+    if not receipt:
+        problems.append("there is no receipt")
+    elif (seen := (receipt.get("upstream_prompt_tokens"), receipt.get("completion_tokens"))) != (prompt, completion):
+        problems.append(f"the receipt says {seen}")
+    if receipt:
+        costs = {name: receipt.get(name) for name in ("cost_with_prune_usd", "cost_without_prune_usd")}
+        if any(cost != 0 for cost in costs.values()):
+            problems.append(f"an Ollama call should cost $0, but the receipt says {costs}")
+    assert not problems, f"the provider reported {(prompt, completion)} tokens (input, output), but " + "; ".join(problems)
+
+
+def skip_if_provider_is_busy(status: int, body: str) -> None:
+    """Free models share a limit between all their users. When the provider itself says 429, there is nothing to test."""
+    if status == 429 and '"upstream_status":429' in body.replace(" ", ""):
+        pytest.skip("the provider is busy (429 from the provider, passed on by Prune). Try again later")

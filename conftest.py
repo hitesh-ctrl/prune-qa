@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import contextlib
+import random
+import string
 import uuid
 from collections.abc import Callable, Iterator
 from typing import Any
@@ -12,10 +14,11 @@ import pytest
 
 from prune_qa.classify import classify_failure
 from prune_qa.client import AuthStyle, PruneClient, RecordedExchange
-from prune_qa.config import PruneConfig, load_config
+from prune_qa.config import PROVIDERS, PruneConfig, load_config
 from prune_qa.diff import extract_openapi_operations
 from prune_qa.reporting import RunReport, TestOutcomeRecord, write_reports
-from prune_qa.throttle import RouteThrottle
+from prune_qa.setup_checks import SetupError, mock_problem
+from prune_qa.throttle import FuzzThrottle, RouteThrottle
 
 DEFAULT_PAID_TEST_COST_USD = 0.002
 
@@ -39,6 +42,10 @@ class CostGuard:
             )
         self.spent_usd += estimated_usd
 
+    def settle(self, estimated_usd: float, receipts_usd: float) -> None:
+        """After a test: if its receipts add up to more than the estimate, count what they say."""
+        self.spent_usd += max(0.0, receipts_usd - estimated_usd)
+
 
 def _estimate_item_cost(item: pytest.Item) -> float:
     cost_marker = item.get_closest_marker("cost")
@@ -47,6 +54,11 @@ def _estimate_item_cost(item: pytest.Item) -> float:
     if item.get_closest_marker("costs_money") is not None:
         return DEFAULT_PAID_TEST_COST_USD
     return 0.0
+
+
+def _receipts_usd(exchanges: list[RecordedExchange]) -> float:
+    costs = ((e.receipt or {}).get("cost_with_prune_usd") for e in exchanges)
+    return sum(float(cost) for cost in costs if isinstance(cost, int | float))
 
 
 def _area_from_nodeid(nodeid: str) -> str:
@@ -85,6 +97,16 @@ def pytest_configure(config: pytest.Config) -> None:
             pass
 
 
+@pytest.hookimpl(trylast=True)  # after -m and -k have removed the tests that won't run
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    """Leave out tests for providers that are switched off in PRUNE_PROVIDERS."""
+    switched_off = set(PROVIDERS) - config._prune_cfg.providers  # type: ignore[attr-defined]
+    dropped = [item for item in items if any(item.get_closest_marker(name) for name in switched_off)]
+    if dropped:
+        config.hook.pytest_deselected(items=dropped)
+        items[:] = [item for item in items if item not in dropped]
+
+
 def pytest_runtest_setup(item: pytest.Item) -> None:
     est = _estimate_item_cost(item)
     item._prune_estimated_cost = est  # type: ignore[attr-defined]
@@ -98,7 +120,7 @@ def pytest_runtest_setup(item: pytest.Item) -> None:
 def pytest_runtest_makereport(item: pytest.Item, call: pytest.CallInfo[Any]) -> Iterator[None]:
     outcome = yield
     rep = outcome.get_result()
-    if rep.when != "call" and not (rep.when == "setup" and rep.skipped):
+    if rep.when != "call" and not (rep.when == "setup" and not rep.passed):
         return
 
     report: RunReport = item.config._prune_report  # type: ignore[attr-defined]
@@ -118,11 +140,15 @@ def pytest_runtest_makereport(item: pytest.Item, call: pytest.CallInfo[Any]) -> 
 
     # Find the most recent HTTP exchange recorded during this test
     last_exchange: RecordedExchange | None = None
+    receipts_usd = 0.0
     watermarks: dict[int, int] = getattr(item, "_prune_history_watermark", {})
     for c in item.config._prune_active_clients:  # type: ignore[attr-defined]
         wm = watermarks.get(id(c), 0)
         if len(c.history) > wm:
-            last_exchange = c.history[-1]
+            if last_exchange is None or c.history[-1].finished_at > last_exchange.finished_at:
+                last_exchange = c.history[-1]
+            receipts_usd += _receipts_usd(c.history[wm:])
+    item.config._prune_cost_guard.settle(est_cost, receipts_usd)  # type: ignore[attr-defined]
 
     if rep.passed:
         report.records.append(
@@ -180,7 +206,8 @@ def throttle(config: PruneConfig) -> RouteThrottle:
     return RouteThrottle(
         proxy_rpm=config.proxy_rpm_limit,
         account_rpm=config.account_rpm_limit,
-        enabled=True,
+        # A gateway on this machine has no per-IP limits to respect.
+        enabled=httpx.URL(config.base_url).host not in ("127.0.0.1", "localhost"),
     )
 
 
@@ -306,7 +333,8 @@ def client_b_admin(
 
 @pytest.fixture()
 def run_id() -> str:
-    return f"qa-{uuid.uuid4().hex[:12]}"
+    # Letters only: Shield masks things that look like phone or card numbers, which would break lookups in the mock.
+    return "qa-" + "".join(random.choices(string.ascii_lowercase, k=16))
 
 
 @pytest.fixture()
@@ -343,3 +371,61 @@ def mint_temp_key(client_a_admin: PruneClient) -> Iterator[Callable[..., dict[st
     for kid in reversed(created_ids):
         with contextlib.suppress(Exception):
             client_a_admin.delete(f"/v1/keys/{kid}")
+
+
+@pytest.fixture(scope="session")
+def mock_status(config: PruneConfig) -> str:
+    return mock_problem(config)
+
+
+@pytest.fixture(autouse=True)
+def mock_is_up(request: pytest.FixtureRequest, config: PruneConfig) -> None:
+    """Check the mock once per run, so a closed tunnel doesn't look like many Prune failures."""
+    if request.node.get_closest_marker("ollama") is None:
+        return
+    if not (config.mock_upstream_url and config.mock_admin_token):
+        pytest.skip("PRUNE_MOCK_UPSTREAM_URL or PRUNE_MOCK_ADMIN_TOKEN not set")
+    if problem := request.getfixturevalue("mock_status"):
+        raise SetupError(f"Mock server: {problem}")
+
+
+@pytest.fixture()
+def mock_calls(config: PruneConfig) -> Callable[[str], int]:
+    """mock_calls(text) = how many calls containing that text reached Account B's mock provider."""
+
+    def _count(text: str) -> int:
+        resp = httpx.get(
+            f"{config.mock_upstream_url}/_mock/requests",
+            params={"contains": text},
+            headers={"Authorization": f"Bearer {config.mock_admin_token}"},
+            timeout=30.0,
+        )
+        resp.raise_for_status()
+        return int(resp.json()["count"])
+
+    return _count
+
+
+@pytest.fixture(scope="session")
+def fuzz_client(
+    pytestconfig: pytest.Config,
+    config: PruneConfig,
+    throttle: RouteThrottle,
+) -> Iterator[PruneClient]:
+    """Account B's limited key, at most 1 request a second. Never falls back to the unrestricted key."""
+    if not config.account_b_ci_key:
+        pytest.skip("PRUNE_ACCOUNT_B_CI_KEY not set")
+    if config.account_b_ci_key == config.account_b_unrestricted_key:
+        raise SetupError("PRUNE_ACCOUNT_B_CI_KEY is the unrestricted key. Fuzzing must use the limited one.")
+    client = _register_client(
+        pytestconfig,
+        PruneClient(
+            base_url=config.base_url,
+            api_key=config.account_b_ci_key,
+            timeout_s=config.request_timeout_s,
+            throttle=FuzzThrottle(throttle),
+            extra_secrets=config.all_secrets,
+        ),
+    )
+    yield client
+    client.close()

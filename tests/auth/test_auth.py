@@ -38,7 +38,7 @@ def test_missing_key_rejected(public_client: PruneClient) -> None:
     [
         "not-a-prune-key",
         "prune_invalid_00000000000000000000",
-        "   ",
+        "prune_",  # the prefix with nothing after it. Only spaces is not a valid header, so it can't be sent
     ],
 )
 def test_malformed_or_unknown_key_rejected_and_not_echoed(
@@ -50,7 +50,7 @@ def test_malformed_or_unknown_key_rejected_and_not_echoed(
         api_key=bad_key,
         auth_style=AuthStyle.BEARER,
     )
-    assert_error_envelope(resp, (401, 403), secret_to_check=bad_key.strip() or None)
+    assert_error_envelope(resp, (401, 403), secret_to_check=bad_key if len(bad_key) > 6 else None)
 
 
 @pytest.mark.destructive

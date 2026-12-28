@@ -89,6 +89,7 @@ class RecordedExchange:
     run_id: str | None = None
     receipt: dict[str, Any] | None = None
     sse_events: list[str] = field(default_factory=list)
+    finished_at: float = field(default_factory=time.monotonic)
 
     def to_curl(self) -> str:
         """Build a copy-paste curl command with secrets replaced by $PRUNE_API_KEY."""
@@ -122,6 +123,54 @@ class SSEStreamResult:
     saw_done: bool
     elapsed_ms: float
     raw_text: str
+    text: str = ""
+    usage: dict[str, Any] | None = None
+    receipt: dict[str, Any] | None = None
+    finish_reasons: list[str] = field(default_factory=list)
+    tool_calls: list[dict[str, str]] = field(default_factory=list)
+    bad_lines: list[str] = field(default_factory=list)  # lines that are not valid SSE data
+    first_text_ms: float | None = None
+    cut_off: str = ""  # set if the connection broke before the response ended
+
+    def add_line(self, line: str) -> None:
+        """Read one line of the stream."""
+        if not line or line.startswith((":", "event:", "id:", "retry:")):
+            return
+        if not line.startswith("data:"):
+            self.bad_lines.append(line)
+            return
+        payload = line[5:].strip()
+        self.events.append(payload)
+        if payload == "[DONE]":
+            self.saw_done = True
+            return
+        try:
+            chunk = json.loads(payload)
+        except json.JSONDecodeError:
+            chunk = None
+        if not isinstance(chunk, dict):
+            self.bad_lines.append(line)
+            return
+        self.parsed_chunks.append(chunk)
+        self.usage = chunk.get("usage") or self.usage
+        if isinstance(chunk.get("prune_metadata"), dict):
+            self.receipt = chunk["prune_metadata"]
+        for choice in chunk.get("choices") or []:
+            delta = choice.get("delta") or {}
+            self.text += delta.get("content") or ""
+            for part in delta.get("tool_calls") or []:
+                self._merge_tool_call(part)
+            if choice.get("finish_reason"):
+                self.finish_reasons.append(choice["finish_reason"])
+
+    def _merge_tool_call(self, part: dict[str, Any]) -> None:
+        """A tool call can arrive in pieces that share an index. Join them into name and arguments."""
+        index = part.get("index", 0)
+        while len(self.tool_calls) <= index:
+            self.tool_calls.append({"name": "", "arguments": ""})
+        function = part.get("function") or {}
+        for name in ("name", "arguments"):
+            self.tool_calls[index][name] += function.get(name) or ""
 
 
 class PruneClient:
@@ -209,14 +258,18 @@ class PruneClient:
             req_headers["Content-Type"] = "application/json"
 
         start = time.perf_counter()
-        response = self._client.request(
-            method=method.upper(),
-            url=path,
-            json=json_body,
-            content=content,
-            params=params,
-            headers=req_headers,
-        )
+        try:
+            response = self._client.request(
+                method=method.upper(),
+                url=path,
+                json=json_body,
+                content=content,
+                params=params,
+                headers=req_headers,
+            )
+        except httpx.TransportError as exc:
+            self._record_no_response(method.upper(), path, req_headers, json_body, start, effective_run_id, exc)
+            raise
         elapsed_ms = (time.perf_counter() - start) * 1000.0
 
         receipt = None
@@ -248,6 +301,31 @@ class PruneClient:
         self.history.append(exchange)
         return response
 
+    def _record_no_response(
+        self,
+        method: str,
+        path: str,
+        headers: dict[str, str],
+        json_body: Any,
+        start: float,
+        run_id: str | None,
+        exc: httpx.TransportError,
+    ) -> None:
+        """Keep a failed request for the report too. Status 0 means that no full response arrived."""
+        self.history.append(
+            RecordedExchange(
+                method=method,
+                url=f"{self.base_url}{path}",
+                request_headers=redact_headers(headers, self._extra_secrets),
+                request_body=json_body,
+                status_code=0,
+                response_headers={},
+                response_body=redact_text(f"no response: {type(exc).__name__}: {exc}", self._extra_secrets),
+                elapsed_ms=round((time.perf_counter() - start) * 1000.0, 2),
+                run_id=run_id,
+            )
+        )
+
     def get(self, path: str, **kwargs: Any) -> httpx.Response:
         return self.request("GET", path, **kwargs)
 
@@ -259,6 +337,37 @@ class PruneClient:
 
     def delete(self, path: str, **kwargs: Any) -> httpx.Response:
         return self.request("DELETE", path, **kwargs)
+
+    @staticmethod
+    def _chat_body(model: str, prompt: str, extra: dict[str, Any]) -> dict[str, Any]:
+        messages = [{"role": "user", "content": prompt}]
+        return {"model": model, "messages": messages, "max_tokens": 32, "temperature": 0, **extra}
+
+    def chat(
+        self,
+        model: str,
+        prompt: str,
+        *,
+        path: str = "/v1/chat/completions",
+        headers: dict[str, str] | None = None,
+        **extra: Any,
+    ) -> httpx.Response:
+        """Send one user message. Extra keyword arguments go into the request body."""
+        return self.post(path, json_body=self._chat_body(model, prompt, extra), headers=headers)
+
+    def chat_stream(
+        self,
+        model: str,
+        prompt: str,
+        *,
+        path: str = "/v1/chat/completions",
+        headers: dict[str, str] | None = None,
+        max_events: int | None = None,
+        **extra: Any,
+    ) -> SSEStreamResult:
+        """Like ``chat``, but streamed, and asking for token counts at the end."""
+        body = self._chat_body(model, prompt, {"stream": True, "stream_options": {"include_usage": True}, **extra})
+        return self.stream_post(path, json_body=body, headers=headers, max_events=max_events)
 
     def stream_post(
         self,
@@ -279,39 +388,37 @@ class PruneClient:
         if headers:
             req_headers.update(headers)
 
-        events: list[str] = []
-        parsed_chunks: list[dict[str, Any]] = []
-        saw_done = False
         raw_lines: list[str] = []
-
         start = time.perf_counter()
-        with self._client.stream("POST", path, json=json_body, headers=req_headers) as resp:
-            status_code = resp.status_code
-            resp_headers = dict(resp.headers)
-            for line in resp.iter_lines():
-                raw_lines.append(line)
-                if line.startswith("data:"):
-                    payload = line[5:].strip()
-                    events.append(payload)
-                    if payload == "[DONE]":
-                        saw_done = True
-                    else:
-                        try:
-                            obj = json.loads(payload)
-                            if isinstance(obj, dict):
-                                parsed_chunks.append(obj)
-                        except json.JSONDecodeError:
-                            pass
-                    if max_events is not None and len(events) >= max_events:
-                        break
-        elapsed_ms = (time.perf_counter() - start) * 1000.0
-        raw_text = "\n".join(raw_lines)
-
-        receipt = None
-        for chunk in reversed(parsed_chunks):
-            if isinstance(chunk.get("prune_metadata"), dict):
-                receipt = chunk["prune_metadata"]
-                break
+        try:
+            with self._client.stream("POST", path, json=json_body, headers=req_headers) as resp:
+                result = SSEStreamResult(
+                    status_code=resp.status_code,
+                    headers=dict(resp.headers),
+                    events=[],
+                    parsed_chunks=[],
+                    saw_done=False,
+                    elapsed_ms=0.0,
+                    raw_text="",
+                )
+                try:
+                    for line in resp.iter_lines():
+                        raw_lines.append(line)
+                        if not resp.is_success:
+                            continue  # an error body, kept in raw_text
+                        result.add_line(line)
+                        if result.text and result.first_text_ms is None:
+                            result.first_text_ms = (time.perf_counter() - start) * 1000.0
+                        if max_events is not None and len(result.events) >= max_events:
+                            break
+                except httpx.RemoteProtocolError as exc:
+                    # The gateway hung up mid-stream. The test decides whether that is right.
+                    result.cut_off = redact_text(str(exc), self._extra_secrets)
+        except httpx.TransportError as exc:
+            self._record_no_response("POST", path, req_headers, json_body, start, effective_run_id, exc)
+            raise
+        result.elapsed_ms = round((time.perf_counter() - start) * 1000.0, 2)
+        result.raw_text = "\n".join(raw_lines)
 
         self.history.append(
             RecordedExchange(
@@ -319,24 +426,16 @@ class PruneClient:
                 url=f"{self.base_url}{path}",
                 request_headers=redact_headers(req_headers, self._extra_secrets),
                 request_body=json_body,
-                status_code=status_code,
-                response_headers=redact_headers(resp_headers, self._extra_secrets),
-                response_body=redact_text(raw_text[:8000], self._extra_secrets),
-                elapsed_ms=round(elapsed_ms, 2),
+                status_code=result.status_code,
+                response_headers=redact_headers(result.headers, self._extra_secrets),
+                response_body=redact_text(result.raw_text[:8000], self._extra_secrets),
+                elapsed_ms=result.elapsed_ms,
                 run_id=effective_run_id,
-                receipt=receipt,
-                sse_events=events[:50],
+                receipt=result.receipt,
+                sse_events=result.events[:50],
             )
         )
-        return SSEStreamResult(
-            status_code=status_code,
-            headers=resp_headers,
-            events=events,
-            parsed_chunks=parsed_chunks,
-            saw_done=saw_done,
-            elapsed_ms=round(elapsed_ms, 2),
-            raw_text=raw_text,
-        )
+        return result
 
     def iter_history(self) -> Iterator[RecordedExchange]:
         return iter(self.history)

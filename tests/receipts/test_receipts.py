@@ -47,10 +47,9 @@ def test_receipt_online_and_offline_verification_and_tamper_detection(
             f"Expected valid=True from {verify_path}, got {v_json!r}"
         )
 
-    # 2. Offline Ed25519 verification using /v1/public-key.pem (when receipt is signed)
-    if any(k in receipt for k in ("signature", "ed25519_signature", "sig")):
-        offline = verify_receipt_offline(receipt, public_key_pem)
-        assert offline.valid is True, f"Offline Ed25519 check failed: {offline.reason}"
+    # 2. Offline Ed25519 verification using /v1/public-key.pem
+    offline = verify_receipt_offline(receipt, public_key_pem)
+    assert offline.valid is True, f"Offline Ed25519 check failed: {offline.reason}"
 
     # 3. One changed field must make verification fail
     tampered = tamper_receipt(receipt)
@@ -63,9 +62,8 @@ def test_receipt_online_and_offline_verification_and_tamper_detection(
     else:
         assert t_resp.status_code in (400, 422)
 
-    if any(k in tampered for k in ("signature", "ed25519_signature", "sig")):
-        offline_bad = verify_receipt_offline(tampered, public_key_pem)
-        assert offline_bad.valid is False
+    offline_bad = verify_receipt_offline(tampered, public_key_pem)
+    assert offline_bad.valid is False
 
     # 4. Run receipt endpoint
     run_rec = client_a.get(f"/v1/runs/{run_id}/receipt")

@@ -122,3 +122,17 @@ class RouteThrottle:
         if bucket == "account":
             return await self._account.acquire_async()
         return 0.0
+
+
+class FuzzThrottle(RouteThrottle):
+    """At most 1 request a second, on top of the limits shared with every other client."""
+
+    def __init__(self, shared: RouteThrottle) -> None:
+        super().__init__(enabled=shared.enabled)
+        self._shared = shared
+        self._per_second = SlidingWindowLimiter(max_requests=1, window_seconds=1.0)
+
+    def acquire(self, path: str) -> float:
+        if not self.enabled:
+            return 0.0
+        return self._shared.acquire(path) + self._per_second.acquire()

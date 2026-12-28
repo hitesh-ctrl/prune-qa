@@ -35,7 +35,7 @@ def test_blocked_call_appears_in_audit_events(
         f"GET /v1/audit/events failed: {events_resp.status_code} {events_resp.text[:300]}"
     )
     body = events_resp.json()
-    events = body if isinstance(body, list) else body.get("events", body.get("items", []))
+    events = body if isinstance(body, list) else body["data"]
     assert isinstance(events, list)
     assert len(events) >= 1, "Expected at least one audit event after triggering a blocked call"
 

@@ -27,9 +27,11 @@ PUBLISHED_PRICES: dict[str, ModelPrice] = {
     # Anthropic
     "claude-3-5-haiku-latest": ModelPrice(input_per_1m=0.80, output_per_1m=4.00),
     "claude-3-5-haiku-20241022": ModelPrice(input_per_1m=0.80, output_per_1m=4.00),
+    "claude-haiku-4-5-20251001": ModelPrice(input_per_1m=1.00, output_per_1m=5.00),
     "claude-3-haiku-20240307": ModelPrice(input_per_1m=0.25, output_per_1m=1.25),
     "claude-sonnet-4-20250514": ModelPrice(input_per_1m=3.00, output_per_1m=15.00),
     # Google Gemini
+    "gemini/gemini-3.5-flash-lite": ModelPrice(input_per_1m=0.30, output_per_1m=2.50),
     "gemini-2.0-flash-lite": ModelPrice(input_per_1m=0.075, output_per_1m=0.30),
     "gemini-2.0-flash": ModelPrice(input_per_1m=0.10, output_per_1m=0.40),
     "gemini-2.5-flash": ModelPrice(input_per_1m=0.15, output_per_1m=0.60),

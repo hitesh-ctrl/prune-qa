@@ -11,6 +11,7 @@ from typing import Any
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from cryptography.hazmat.primitives.serialization import load_pem_public_key
+from prune.verify import ReceiptVerificationError, verify_receipt
 
 
 @dataclass(frozen=True)
@@ -67,12 +68,22 @@ def verify_receipt_offline(
 ) -> ReceiptVerificationResult:
     """Verify a signed Prune receipt offline using the Ed25519 public key PEM.
 
-    Handles both envelope styles:
+    Live receipts carry ``receipt_signature`` and sign only some of their fields, so Prune's own SDK checks those.
+
+    Also handles two generic envelope styles:
     1. ``{"payload": {...}, "signature": "..."}`` (detached payload)
     2. Flat receipt dict with ``signature`` / ``ed25519_signature`` removed before canonicalizing.
     """
     if not isinstance(receipt, dict):
         return ReceiptVerificationResult(False, "receipt is not a JSON object")
+
+    if isinstance(receipt.get("receipt_signature"), str) and receipt["receipt_signature"].strip():
+        try:
+            key = load_ed25519_public_key(public_key_pem)
+            verify_receipt(receipt, public_key_bytes=key.public_bytes_raw())
+        except (ReceiptVerificationError, ValueError) as exc:
+            return ReceiptVerificationResult(False, f"signature verification failed: {exc}", "receipt_signature")
+        return ReceiptVerificationResult(True, "signature verified offline", "receipt_signature")
 
     sig_field = None
     for candidate in ("signature", "ed25519_signature", "sig"):
@@ -119,7 +130,7 @@ def tamper_receipt(receipt: dict[str, Any]) -> dict[str, Any]:
     """Return a copy of a receipt with one signed field mutated to test tamper detection."""
     mutated = copy.deepcopy(receipt)
     target = mutated["payload"] if isinstance(mutated.get("payload"), dict) else mutated
-    for numeric_key in ("cost_usd", "total_tokens", "input_tokens", "prompt_tokens", "output_tokens"):
+    for numeric_key in ("cost_with_prune_usd", "cost_usd", "total_tokens", "input_tokens", "prompt_tokens", "output_tokens"):
         if isinstance(target.get(numeric_key), (int, float)):
             target[numeric_key] = target[numeric_key] + 1
             return mutated
